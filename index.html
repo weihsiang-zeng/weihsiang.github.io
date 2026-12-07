@@ -1505,7 +1505,7 @@ fn sandClouds(base:vec3f,d:vec3f,surface:f32,pixelAngle:f32)->vec3f {
         let near=smoothstep(.15*s,.9*s,length(outside))*(1.-endOn);
         if near<.01 {break;}
         let lod=clamp(log2(pixelAngle*(tn+tf)*.5*512./sv)+blur,0.,10.);
-        let STEPS=10;
+        let STEPS=select(select(6,8,plumes.info.z>.5),10,plumes.info.z>1.5);   // quality tier
         let ds=(tf-tn)/f32(STEPS);
         let jit=dustHash(d*3917.+vec3f(seed));
         let sa=dot(SUN,across);
@@ -3043,15 +3043,18 @@ async function start(){
       else if(s[7]>1.)bands[2].push([key*(1.6-.3*s[7]),s]);
     }
     bands.forEach(b=>b.sort((a,c)=>a[0]-c[0]));
-    const quota=[5,7,6],list=[],spare=[];
+    // quality tier (2 full, 1 mid, 0 low) caps how many clouds are drawn; the bands keep their
+    // nearest/biggest, so the front copies and the far-left bank survive a cut
+    const quota=[[3,3,3],[4,5,4],[5,7,6]][quality],plumeCap=[10,14,PLUME_MAX][quality],list=[],spare=[];
     bands.forEach((b,i)=>{list.push(...b.slice(0,quota[i]));spare.push(...b.slice(quota[i]));});
     spare.sort((a,c)=>a[0]-c[0]);
-    list.push(...spare.slice(0,Math.max(0,PLUME_MAX-list.length)));
+    list.push(...spare.slice(0,Math.max(0,plumeCap-list.length)));
     // composited front to back in the shader: order by true distance
     list.sort((a,c)=>Math.hypot(a[1][0]-ex,a[1][2]-ez)-Math.hypot(c[1][0]-ex,c[1][2]-ez));
-    const n=Math.min(PLUME_MAX,list.length);
+    const n=Math.min(plumeCap,list.length);
     plumeValues.fill(0);
     plumeValues[0]=n;
+    plumeValues[2]=quality;
     for(let i=0;i<n;i++)plumeValues.set(list[i][1],4+i*8);
     // gust spots: sand-cloud sprites anywhere on the ground near the walker (28 m cells, 45%
     // active, nearest 10 within 130 m), so big clouds also rise close by, not only on far crests
@@ -3065,7 +3068,7 @@ async function start(){
       if(dist<GUST_RANGE&&dist>6)gusts.push([dist,gx,height(gx,gz),gz,cellHash(cx,cz,14)*97.]);
     }
     gusts.sort((a,b)=>a[0]-b[0]);
-    const m=Math.min(GUST_MAX,gusts.length);
+    const m=Math.min([6,9,GUST_MAX][quality],gusts.length);
     plumeValues[1]=m;
     for(let i=0;i<m;i++)plumeValues.set(gusts[i].slice(1),4+PLUME_MAX*8+i*4);
     device.queue.writeBuffer(plumeBuffer,0,plumeValues);
@@ -3806,7 +3809,35 @@ async function start(){
   window.addEventListener('keyup',event=>keys.delete(event.code));
   window.addEventListener('blur',()=>keys.clear());
   const values = new Float32Array(16);
+  // ---- Adaptive quality: keep slower laptops smooth ----
+  // Average frame time is measured over 1 s windows. Below ~40 fps the internal resolution steps
+  // down (to 60%); still too slow, the quality tier drops (fewer clouds, fewer volume steps), and
+  // at the lowest tier resolution may go to 50%. Steady >54 fps for 3 s lets resolution climb
+  // back; tiers only go down, so the picture doesn't pump. Fast machines never change.
+  // ?scale=0.6&quality=0 forces a setting (adaptation off); window.perf shows the state.
+  const perfParams=new URLSearchParams(location.search);
+  const forcedPerf=perfParams.has('scale')||perfParams.has('quality');
+  let renderScale=Math.min(1,Math.max(.5,Number(perfParams.get('scale'))||1));
+  let quality=perfParams.has('quality')?Math.min(2,Math.max(0,Math.round(Number(perfParams.get('quality'))))):2;
+  let perfMs=0,perfFrames=0,perfGood=0;
+  window.perf={get scale(){return renderScale},get quality(){return quality},fps:0};
+  function adaptQuality(ms){
+    if(forcedPerf||ms>250||document.hidden)return;   // tab switches and hitches don't count
+    perfMs+=ms;perfFrames++;
+    if(perfMs<1000)return;
+    const avg=perfMs/perfFrames;perfMs=0;perfFrames=0;
+    window.perf.fps=Math.round(1000/avg);
+    if(avg>25){
+      perfGood=0;
+      if(renderScale>.65)renderScale=Math.max(.6,renderScale-.1);
+      else if(quality>0)quality--;
+      else renderScale=Math.max(.5,renderScale-.05);
+    }else if(avg<18.5){
+      if(++perfGood>=3&&renderScale<1){renderScale=Math.min(1,renderScale+.05);perfGood=0;}
+    }else perfGood=0;
+  }
   function renderFrame(time){
+    if(previous)adaptQuality(time-previous);
     const dt=Math.min(.045,(time-previous)/1000);
     if(active)goggleAge=Math.min(goggleAge+dt,GOGGLE_SECONDS*1.2);
     if(active&&['KeyW','KeyA','KeyS','KeyD'].some(k=>keys.has(k)))walkStarted=true;
@@ -3914,8 +3945,8 @@ async function start(){
     if(!ended&&walkClock>58.2)showRebirth();
     if(lid>0){lidUp.style.transform=`translateY(${-105+lid*75}%)`;lidDown.style.transform=`translateY(${105-lid*70}%)`;lids.style.background=lid>.97?'#000':'';}
     // Internal resolution: up to 1100 x 466 (same pixel budget as before, at 2.36:1).
-    const scale=Math.min(1,1100/Math.max(1,canvas.clientWidth));
-    const width=Math.max(2,Math.round(canvas.clientWidth*scale));
+    const scale=Math.min(1,1100/Math.max(1,canvas.clientWidth))*renderScale;
+    const width=Math.max(2,Math.round(canvas.clientWidth*scale/8)*8);
     const heightPx=Math.max(2,Math.round(width/2.36));
     if(!colorTarget||canvas.width!==width||canvas.height!==heightPx)resize(width,heightPx);
     values.set([eyeX,eyeY,eyeZ,time/1000,viewYaw,viewPitch,width,heightPx,mode,lensFlags+.999*Math.min(goggleAge/GOGGLE_SECONDS,1),Number(parallax)+2*Number(sheets)+4*cloudTest+16*Number(!debris)+.999*bloomRise,roll]);
